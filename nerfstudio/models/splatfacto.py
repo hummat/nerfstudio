@@ -24,6 +24,7 @@ from typing import Dict, List, Literal, Optional, Tuple, Type, Union
 
 import torch
 from gsplat.strategy import DefaultStrategy, MCMCStrategy
+from gsplat.strategy.ops import remove
 
 try:
     from gsplat.rendering import rasterization
@@ -34,10 +35,12 @@ from torch.nn import Parameter
 
 from nerfstudio.cameras.camera_optimizers import CameraOptimizer, CameraOptimizerConfig
 from nerfstudio.cameras.cameras import Cameras
+from nerfstudio.data.datamanagers.base_datamanager import DataManager
 from nerfstudio.data.scene_box import OrientedBox
 from nerfstudio.engine.callbacks import TrainingCallback, TrainingCallbackAttributes, TrainingCallbackLocation
 from nerfstudio.engine.optimizers import Optimizers
 from nerfstudio.model_components.lib_bilagrid import BilateralGrid, color_correct, slice, total_variation_loss
+from nerfstudio.model_components.splat_pruning import max_pixel_weight
 from nerfstudio.models.base_model import Model, ModelConfig
 from nerfstudio.utils.colors import get_color
 from nerfstudio.utils.math import k_nearest_sklearn, random_quat_tensor
@@ -166,6 +169,13 @@ class SplatfactoModelConfig(ModelConfig):
     """Regularization term for opacity in MCMC strategy. Only enabled when using MCMC strategy"""
     mcmc_scale_reg: float = 0.01
     """Regularization term for scale in MCMC strategy. Only enabled when using MCMC strategy"""
+    prune_to: Optional[int] = None
+    """MCMC strategy only: train up to max_gs_num Gaussians, then prune to this many, keeping those with the largest
+    share of any training pixel's colour (RadSplat, https://arxiv.org/abs/2403.13806). None: no pruning."""
+    prune_from: int = 20000
+    """Step of the first pruning round; the count stops growing there. The last round is at stop_split_at."""
+    prune_rounds: int = 2
+    """Pruning rounds, evenly spaced; each removes the same share of what is left."""
 
 
 class SplatfactoModel(Model):
@@ -290,9 +300,15 @@ class SplatfactoModel(Model):
                 verbose=False,
             )
             self.strategy_state = self.strategy.initialize_state()
+            if self.config.prune_to is not None and not (
+                self.config.prune_rounds >= 1 and self.config.prune_from < self.config.stop_split_at
+            ):
+                raise ValueError("Pruning needs prune_rounds >= 1 and prune_from before stop_split_at.")
         else:
             raise ValueError(f"""Splatfacto does not support strategy {self.config.strategy}
                              Currently, the supported strategies include default and mcmc.""")
+        if self.config.prune_to is not None and self.config.strategy != "mcmc":
+            raise ValueError("prune_to needs strategy mcmc, which keeps a fixed count.")
 
     @property
     def colors(self):
@@ -374,6 +390,8 @@ class SplatfactoModel(Model):
                 packed=False,
             )
         elif isinstance(self.strategy, MCMCStrategy):
+            if self.config.prune_to is not None and step >= self.config.prune_from:
+                self.strategy.cap_max = self.num_points  # dead Gaussians still move, pruned ones do not grow back
             self.strategy.step_post_backward(
                 params=self.gauss_params,
                 optimizers=self.optimizers,
@@ -402,7 +420,47 @@ class SplatfactoModel(Model):
                 self.step_post_backward,
             )
         )
+        if self.config.prune_to is not None:
+            assert training_callback_attributes.pipeline is not None
+            cbs.append(
+                TrainingCallback(
+                    [TrainingCallbackLocation.AFTER_TRAIN_ITERATION],
+                    self.prune,
+                    iters=tuple(self.pruning_steps()),
+                    args=[training_callback_attributes.pipeline.datamanager],
+                )
+            )
         return cbs
+
+    def pruning_steps(self) -> List[int]:
+        first, last, rounds = self.config.prune_from, self.config.stop_split_at, self.config.prune_rounds
+        return [last - (last - first) * i // max(rounds - 1, 1) for i in reversed(range(rounds))]
+
+    @torch.no_grad()
+    def prune(self, datamanager: DataManager, step: int):
+        """One pruning round over all training photos."""
+        assert self.config.prune_to is not None and datamanager.train_dataset is not None
+        n = self.num_points
+        rounds_left = sum(s >= step for s in self.pruning_steps())
+        keep = round(n * (self.config.prune_to / n) ** (1 / rounds_left))
+        if keep >= n:
+            return
+        cameras = datamanager.train_dataset.cameras
+        scores = torch.zeros(n, device=self.device)
+        self.eval()  # full resolution, no random background
+        for i in range(len(cameras)):
+            self.get_outputs_for_camera(cameras[i : i + 1])
+            scores = torch.maximum(scores, max_pixel_weight(self.info))
+        self.train()
+        drop = torch.ones(n, dtype=torch.bool, device=self.device)
+        kept = torch.topk(scores, keep)
+        drop[kept.indices] = False
+        remove(params=self.gauss_params, optimizers=self.optimizers, state={}, mask=drop)
+        torch.cuda.empty_cache()
+        CONSOLE.log(
+            f"Step {step}: pruned {n} Gaussians to {keep}; the kept ones hold at least "
+            f"{kept.values[-1].item():.3f} of some training pixel"
+        )
 
     def step_cb(self, optimizers: Optimizers, step):
         self.step = step
