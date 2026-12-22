@@ -38,6 +38,7 @@ from nerfstudio.data.scene_box import OrientedBox
 from nerfstudio.engine.callbacks import TrainingCallback, TrainingCallbackAttributes, TrainingCallbackLocation
 from nerfstudio.engine.optimizers import Optimizers
 from nerfstudio.model_components.lib_bilagrid import BilateralGrid, color_correct, slice, total_variation_loss
+from nerfstudio.model_components.lib_ppisp import PPISP
 from nerfstudio.models.base_model import Model, ModelConfig
 from nerfstudio.utils.colors import get_color
 from nerfstudio.utils.math import k_nearest_sklearn, random_quat_tensor
@@ -154,6 +155,10 @@ class SplatfactoModelConfig(ModelConfig):
     """If True, use bilateral grid to handle the ISP changes in the image space. This technique was introduced in the paper 'Bilateral Guided Radiance Field Processing' (https://bilarfpro.github.io/)."""
     grid_shape: Tuple[int, int, int] = (16, 16, 8)
     """Shape of the bilateral grid (X, Y, W)"""
+    use_ppisp: bool = False
+    """If True, learn each training photo's exposure and white balance and the camera's vignetting and response curve
+    (PPISP, https://arxiv.org/abs/2601.18336). Evaluation renders and exported splats leave them out and show the scene
+    at the photos' average exposure and white balance. For photos of one camera; not together with use_bilateral_grid."""
     color_corrected_metrics: bool = False
     """If True, apply color correction to the rendered images before computing the metrics."""
     strategy: Literal["default", "mcmc"] = "default"
@@ -257,6 +262,11 @@ class SplatfactoModel(Model):
                 grid_Y=self.config.grid_shape[1],
                 grid_W=self.config.grid_shape[2],
             )
+
+        if self.config.use_ppisp:
+            if self.config.use_bilateral_grid:
+                raise ValueError("use_ppisp and use_bilateral_grid both correct the photos' colours; pick one")
+            self.ppisp = PPISP(self.num_train_data)
 
         # Strategy for GS densification
         if self.config.strategy == "default":
@@ -426,6 +436,8 @@ class SplatfactoModel(Model):
         gps = self.get_gaussian_param_groups()
         if self.config.use_bilateral_grid:
             gps["bilateral_grid"] = list(self.bil_grids.parameters())
+        if self.config.use_ppisp:
+            gps["ppisp"] = list(self.ppisp.parameters())
         self.camera_optimizer.get_param_groups(param_groups=gps)
         return gps
 
@@ -581,6 +593,8 @@ class SplatfactoModel(Model):
 
         background = self._get_background_color()
         rgb = render[:, ..., :3] + (1 - alpha) * background
+        if self.config.use_ppisp and self.training:
+            rgb = self.ppisp(rgb.squeeze(0), camera.metadata["cam_idx"])[None]  # type: ignore
         rgb = torch.clamp(rgb, 0.0, 1.0)
 
         # apply bilateral grid
@@ -706,6 +720,8 @@ class SplatfactoModel(Model):
             self.camera_optimizer.get_loss_dict(loss_dict)
             if self.config.use_bilateral_grid:
                 loss_dict["tv_loss"] = 10 * total_variation_loss(self.bil_grids.grids)
+            if self.config.use_ppisp:
+                loss_dict["ppisp_reg"] = self.ppisp.regularization_loss()
 
         return loss_dict
 
