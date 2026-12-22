@@ -30,6 +30,7 @@ def _no_writers_left(monkeypatch: pytest.MonkeyPatch) -> None:
     """Event writers are module globals that outlive a training."""
     monkeypatch.setattr(writer, "EVENT_WRITERS", [])
     monkeypatch.setattr(writer, "EVENT_STORAGE", [])
+    torch.multiprocessing.set_start_method("spawn", force=True)  # nerfacto's own data manager insists on it
 
 
 def _attempt(dataset: Path) -> Path:
