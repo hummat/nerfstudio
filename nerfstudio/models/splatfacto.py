@@ -81,6 +81,19 @@ def get_viewmat(optimized_camera_to_world):
     return viewmat
 
 
+def quat_to_rotmat(quats: torch.Tensor) -> torch.Tensor:
+    """Rotation matrices [N, 3, 3] of quaternions [N, 4] in gsplat's (w, x, y, z) order, normalised here."""
+    w, x, y, z = torch.nn.functional.normalize(quats, dim=-1).unbind(-1)
+    return torch.stack(
+        [
+            1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+            2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+            2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y),
+        ],
+        dim=-1,
+    ).reshape(-1, 3, 3)  # fmt: skip
+
+
 @dataclass
 class SplatfactoModelConfig(ModelConfig):
     """Splatfacto Model Config, nerfstudio's implementation of Gaussian Splatting"""
@@ -603,6 +616,49 @@ class SplatfactoModel(Model):
             "accumulation": alpha.squeeze(0),  # type: ignore
             "background": background,  # type: ignore
         }  # type: ignore
+
+    def render_normals(self, camera: Cameras) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Each Gaussian's shortest axis as its normal, turned towards the camera and rendered like a colour
+        (DN-Splatter's normal render), in the camera's OpenCV frame (x right, y down, z forward): unit normals
+        [H, W, 3], accumulated opacity [H, W, 1] and the opacity-normalised flatness 1 - s_min / s_mid of the
+        Gaussians there [H, W, 1] (detached; near 1 where the shortest axis is a meaningful normal), at
+        get_outputs' resolution for the same step."""
+        c2w = self.camera_optimizer.apply_to_camera(camera) if self.training else camera.camera_to_worlds
+        d = self._get_downscale_factor()
+        camera.rescale_output_resolution(1 / d)
+        viewmat = get_viewmat(c2w)
+        K = camera.get_intrinsics_matrices().cuda()
+        W, H = int(camera.width.item()), int(camera.height.item())
+        camera.rescale_output_resolution(d)  # type: ignore
+
+        R = viewmat[0, :3, :3]
+        rot = quat_to_rotmat(self.quats)
+        axis = torch.argmin(self.scales, dim=-1)
+        normals = rot.gather(2, axis[:, None, None].expand(-1, 3, 1)).squeeze(-1) @ R.T
+        means_cam = self.means @ R.T + viewmat[0, :3, 3]
+        normals = torch.where((normals * means_cam).sum(-1, keepdim=True) > 0, -normals, normals)
+        sorted_scales = torch.exp(self.scales).sort(dim=-1).values
+        flat = (1 - sorted_scales[:, 0] / sorted_scales[:, 1].clamp_min(1e-12)).detach()[:, None]
+        render, alpha, _ = rasterization(  # type: ignore[reportPossiblyUnboundVariable]
+            means=self.means,
+            quats=self.quats,
+            scales=torch.exp(self.scales),
+            opacities=torch.sigmoid(self.opacities).squeeze(-1),
+            colors=torch.cat([normals, flat], -1),
+            viewmats=viewmat,
+            Ks=K,
+            width=W,
+            height=H,
+            packed=False,
+            near_plane=0.01,
+            far_plane=1e10,
+            render_mode="RGB",
+            sh_degree=None,
+            sparse_grad=False,
+            rasterize_mode=self.config.rasterize_mode,
+        )
+        flat_px = (render[0, ..., 3:] / alpha[0].clamp_min(1e-6)).clamp(0, 1).detach()
+        return torch.nn.functional.normalize(render[0, ..., :3], dim=-1), alpha[0], flat_px
 
     def get_gt_img(self, image: torch.Tensor):
         """Compute groundtruth image with iteration dependent downscale factor for evaluation purpose

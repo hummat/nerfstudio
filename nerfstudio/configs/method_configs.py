@@ -18,6 +18,7 @@ Put all the method implementations in one location.
 
 from __future__ import annotations
 
+import copy
 from collections import OrderedDict
 from typing import Dict, Union
 
@@ -62,6 +63,7 @@ from nerfstudio.models.tensorf import TensoRFModelConfig
 from nerfstudio.models.vanilla_nerf import NeRFModel, VanillaModelConfig
 from nerfstudio.pipelines.base_pipeline import VanillaPipelineConfig
 from nerfstudio.pipelines.dynamic_batch import DynamicBatchPipelineConfig
+from nerfstudio.pipelines.prior_pipeline import PriorPipelineConfig
 from nerfstudio.plugins.registry import discover_methods
 
 method_configs: Dict[str, Union[TrainerConfig, ExternalMethodDummyTrainerConfig]] = {}
@@ -82,6 +84,7 @@ descriptions = {
     "neus-facto": "Implementation of NeuS-Facto. (slow)",
     "splatfacto": "Gaussian Splatting model",
     "splatfacto-big": "Larger version of Splatfacto with higher quality.",
+    "splatfacto-mcmc-prior": "splatfacto-mcmc with a monocular normal prior and down-weighted pseudo-views.",
 }
 
 method_configs["nerfacto"] = TrainerConfig(
@@ -765,6 +768,13 @@ method_configs["splatfacto-mcmc"] = TrainerConfig(
     },
     viewer=ViewerConfig(num_rays_per_chunk=1 << 15),
     vis="viewer",
+)
+
+
+method_configs["splatfacto-mcmc-prior"] = copy.deepcopy(method_configs["splatfacto-mcmc"])
+_mcmc_pipeline = method_configs["splatfacto-mcmc"].pipeline  # type: ignore[union-attr]
+method_configs["splatfacto-mcmc-prior"].pipeline = PriorPipelineConfig(  # type: ignore[union-attr]
+    datamanager=copy.deepcopy(_mcmc_pipeline.datamanager), model=copy.deepcopy(_mcmc_pipeline.model)
 )
 
 
