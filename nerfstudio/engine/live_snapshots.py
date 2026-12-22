@@ -65,9 +65,9 @@ class Snapshots:
                 self.due = step
         if self.due is not None and self.budget.left > 0:
             self.due = None
-            with self.budget.spending():
-                copy = {name: values.detach().cpu() for name, values in self.gaussians.items()}
+            copy = {name: values.detach().cpu() for name, values in self.gaussians.items()}
             self._work = step, self._writer.submit(_write, copy, self._path(step))
+            self.budget.settle()  # before a preview asks for what is left
 
     def close(self) -> None:
         """Wait for the file that is in the works."""

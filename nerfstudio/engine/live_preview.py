@@ -49,6 +49,7 @@ from nerfstudio.utils import colormaps
 from nerfstudio.utils.rich_utils import CONSOLE
 
 BURST = 0.2  # seconds of rendering that can be saved up
+FRAME_GAP = 1 / 15  # seconds between two frames; what a faster rate would cost makes them larger instead
 MIN_HEIGHT = 120  # below that a frame shows too little
 MAX_HEIGHT = 1080
 QUICK = 0.1  # seconds for the first frame of a new view while training is held
@@ -73,28 +74,28 @@ class Budget:
     def __init__(self, train_share: float) -> None:
         self.left = 0.0
         self._live_share = 1.0 - train_share
-        self._since = time.monotonic()  # the end of the last live work
-
-    def after_step(self) -> None:
-        """Count the time since the last call or live work as training."""
-        now = time.monotonic()
-        self.left = min(BURST, self.left + self._live_share * (now - self._since))
-        self._since = now
+        self._since = time.monotonic()  # what came before is counted
 
     @contextmanager
     def spending(self) -> Iterator[None]:
-        if torch.cuda.is_initialized():  # what training still computes is not live work
-            torch.cuda.synchronize()
-        start = time.monotonic()
+        """Everything in here is live work, and the time since the last was training."""
+        now = time.monotonic()
+        self.left = min(BURST, self.left + self._live_share * (now - self._since))
+        self._since = now
         try:
             yield
         finally:
-            self._since = time.monotonic()
-            self.left -= self._since - start
+            self.settle()
 
-    def refund(self, left: float) -> None:
-        """Back to what was LEFT: training was held on purpose, which is not on the budget."""
-        self.left = left
+    def settle(self) -> None:
+        """Take what was spent until now from what is left."""
+        now = time.monotonic()
+        self.left -= now - self._since
+        self._since = now
+
+    def forgive(self) -> None:
+        """Do not count the time since the last call: training was held on purpose, which is not on the budget."""
+        self._since = time.monotonic()
 
 
 @dataclass(eq=False)
@@ -228,6 +229,8 @@ class Preview:
         self.channels = [channel for channel, name in OUTPUTS.items() if name in outputs]
         self.link = Link(path)
         self._rate: float | None = None  # rays per second
+        self._moving_rate: float | None = None  # the same with all that a frame takes while training goes on
+        self._moved = -math.inf  # when the last such frame was sent
         self._max_height = MAX_HEIGHT
         self._ooms = 0
         self._problem: str | None = None
@@ -244,18 +247,23 @@ class Preview:
         height = 0 if held else self._height_in_budget(client)
         if self._problem is not None or not (held or height):
             return
-        left = self.budget.left
-        with self.budget.spending():
-            try:
-                with undisturbed(self.model):
-                    if held:
-                        self._hold(step)
-                    elif picture := self._render(client, height):
-                        self._send(client, step, picture, passes=1)
-            except Exception as error:  # a preview is not worth a training that ran for hours
-                self._suspend(f"{type(error).__name__}: {error}")
+        if torch.cuda.is_initialized():  # what training still computes does not count as rendering
+            torch.cuda.synchronize()
+        self.budget.settle()
+        start = time.monotonic()
+        try:
+            with undisturbed(self.model):
+                if held:
+                    self._hold(step)
+                elif picture := self._render(client, height):
+                    self._send(client, step, picture, passes=1)
+                    self._moved = time.monotonic()
+                    rate = picture.depth.numel() / (self._moved - start)
+                    self._moving_rate = _smooth(self._moving_rate, rate)
+        except Exception as error:  # a preview is not worth a training that ran for hours
+            self._suspend(f"{type(error).__name__}: {error}")
         if held:
-            self.budget.refund(left)
+            self.budget.forgive()
 
     def close(self) -> None:
         self.link.close()
@@ -280,26 +288,28 @@ class Preview:
         self._problem = problem
         CONSOLE.print(f"[bold yellow]The live preview is off, training goes on: {problem}")
 
-    def _height(self, client: Client, seconds: float | None) -> int:
-        """The height of a frame of CLIENT's view that takes SECONDS (None: any time), within the limits."""
+    def _height(self, client: Client, seconds: float | None, rate: float | None = None) -> int:
+        """The height of a frame of CLIENT's view that takes SECONDS (None: any time) at RATE, within the limits."""
         assert client.camera is not None
         full = min(client.camera["height"], self._max_height)
         if seconds is None:
             return full
-        if self._rate is None:
+        if rate is None:
             return min(full, MIN_HEIGHT)
         aspect = client.camera["width"] / client.camera["height"]
-        return max(1, min(full, int(math.sqrt(max(seconds, 0.0) * self._rate / aspect))))
+        return max(1, min(full, int(math.sqrt(max(seconds, 0.0) * rate / aspect))))
 
     def _height_in_budget(self, client: Client) -> int:
         """The height of the frame that CLIENT gets now, 0 for none."""
         view = client.view
         if view is None or client.credits == 0 or self.budget.left <= 0:
             return 0
+        if time.monotonic() - self._moved < FRAME_GAP:
+            return 0
         # A new view is shown as soon as it can be; the same one again only shows the weights change.
         if self._shown == (client, view) and self.budget.left < BURST:
             return 0
-        height = self._height(client, self.budget.left)
+        height = self._height(client, self.budget.left, self._moving_rate)
         least = min(MIN_HEIGHT, self._height(client, None))
         if height >= least:
             return height
@@ -321,7 +331,7 @@ class Preview:
                 continue
             if refined is None or refined.client is not client or refined.view != asked:
                 refined, seconds = Refined(client, asked), QUICK
-            height, full = self._height(client, seconds), self._height(client, None)
+            height, full = self._height(client, seconds, self._rate), self._height(client, None)
             if height < full:
                 if credits == 0:
                     self._wait(client, asked, credits)
@@ -383,7 +393,7 @@ class Preview:
             return None
         seconds = time.monotonic() - start
         rate = height * width / seconds
-        self._rate = rate if self._rate is None else 0.7 * self._rate + 0.3 * rate
+        self._rate = _smooth(self._rate, rate)
         depth, seen = images["depth"], images["accumulation"]
         colour = images[OUTPUTS[channel]]
         if channel == "depth":
@@ -511,6 +521,10 @@ def _pack_depth(depth: np.ndarray, seen: np.ndarray) -> tuple[float, float, byte
     values = np.where(seen, scaled.round().clip(0, 65534), 65535).astype("<u2")
     packer = zlib.compressobj(level=1, wbits=-15)
     return near, far, packer.compress(values.tobytes()) + packer.flush()
+
+
+def _smooth(last: float | None, value: float) -> float:
+    return value if last is None else 0.7 * last + 0.3 * value
 
 
 def _halton(index: int, base: int) -> float:

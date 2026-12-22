@@ -37,7 +37,7 @@ class Ball(Model):
         torch.nn.Module.__init__(self)  # without what a Model sets up from its config
         self.config = SimpleNamespace(eval_num_rays_per_chunk=4096)
         self.sampler = ProposalNetworkSampler()
-        self.rays = 0
+        self.rays = self.calls = 0
         self.fail: Exception | None = None
 
     def forward(self, rays: Any) -> dict[str, torch.Tensor]:
@@ -47,6 +47,7 @@ class Ball(Model):
         if self.fail:
             raise self.fail
         self.rays += len(rays)
+        self.calls += 1
         along = -(rays.origins * rays.directions).sum(-1, keepdim=True)
         gap = (rays.origins + along * rays.directions).norm(dim=-1, keepdim=True)
         hit = (gap < BALL).float()
@@ -103,8 +104,8 @@ def _steps(preview: Preview, count: int) -> None:
     """COUNT training steps of one second each, as the budget counts them."""
     for step in range(count):
         preview.budget._since -= 1.0
-        preview.budget.after_step()
-        preview.after_step(step)
+        with preview.budget.spending():
+            preview.after_step(step)
 
 
 def test_the_browser_sees_the_field_from_its_camera(preview: Preview) -> None:
@@ -163,14 +164,37 @@ def test_training_keeps_its_share_of_the_time(preview: Preview, monkeypatch: pyt
             browser.say("credit")
             _heard(preview, (1, 0))
         now[0] += 0.1
-        preview.budget.after_step()
-        preview.after_step(step)
+        with preview.budget.spending():
+            preview.after_step(step)
     spent = (preview.model.rays - start) * 1e-5
     assert 0.5 < spent / (200 * 0.1) * 10 <= 1.1, "about a tenth of the training time, at most a burst more"
     while frames < 3:
         header, _ = browser.frame()
         frames += 1
         assert header["h"] >= live_preview.MIN_HEIGHT
+
+
+def test_a_fast_model_gets_larger_frames_not_more_of_them(preview: Preview, monkeypatch: pytest.MonkeyPatch) -> None:
+    """As with splats: a frame takes 3 ms however small it is, and one of 720 lines takes 26 ms; a step takes 10 ms."""
+    now, model = [0.0], preview.model
+    preview._chunk = 10**9
+    monkeypatch.setattr(live_preview.time, "monotonic", lambda: now[0] + model.calls * 3e-3 + model.rays * 3e-8)
+    preview.budget._since = live_preview.time.monotonic()
+    browser = Browser(preview.link.path)
+    rev = 0
+    for step in range(400):
+        client = preview.link.client
+        if client is None or client.credits == 0:
+            rev += 1
+            browser.look(rev, height=720)
+            browser.say("credit")
+            _heard(preview, (rev, 0))
+        now[0] += 0.01
+        with preview.budget.spending():
+            preview.after_step(step)
+    heights = [browser.frame()[0]["h"] for _ in range(rev - 1)]
+    assert 40 <= len(heights) <= 65, "10 to 15 frames per second"
+    assert min(heights[10:]) >= 200
 
 
 def test_a_held_training_refines_the_view_and_goes_on(preview: Preview) -> None:
