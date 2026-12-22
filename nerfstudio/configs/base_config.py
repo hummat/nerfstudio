@@ -121,6 +121,25 @@ class LoggingConfig(PrintableConfig):
     """
 
 
+# Live reporting to a viewer
+@dataclass
+class LiveConfig(PrintableConfig):
+    """What mini-mesh's browser viewer gets to see of a training while it runs. Not saved with the run."""
+
+    attempt_dir: Optional[Path] = None
+    """Directory of mini-mesh's run attempt; scalars, checkpoints and evaluation images are reported there. If None,
+    nothing is reported."""
+    socket: Optional[Path] = None
+    """Unix socket to make for live previews of the model. If None, there are none."""
+    train_share: float = 0.9
+    """Share of the time that training keeps while someone watches the preview or snapshots are taken."""
+    snapshots: Literal["off", "on-demand", "periodic"] = "off"
+    """Files of the Gaussians while they train: when the browser asks for one, or every `snapshot_every` steps as
+    well."""
+    snapshot_every: int = 1000
+    """Steps between two periodic snapshots."""
+
+
 # Viewer related configs
 @dataclass
 class ViewerConfig(PrintableConfig):

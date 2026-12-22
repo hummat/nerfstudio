@@ -37,6 +37,7 @@ from torch.amp.grad_scaler import GradScaler
 
 from nerfstudio.configs.experiment_config import ExperimentConfig
 from nerfstudio.engine.callbacks import TrainingCallback, TrainingCallbackAttributes, TrainingCallbackLocation
+from nerfstudio.engine.live import LiveHook
 from nerfstudio.engine.optimizers import Optimizers
 from nerfstudio.pipelines.base_pipeline import VanillaPipeline
 from nerfstudio.utils import profiler, writer
@@ -112,6 +113,7 @@ class Trainer:
     pipeline: VanillaPipeline
     optimizers: Optimizers
     callbacks: List[TrainingCallback]
+    live: Optional[LiveHook] = None
 
     def __init__(self, config: TrainerConfig, local_rank: int = 0, world_size: int = 1) -> None:
         self.train_lock = Lock()
@@ -217,6 +219,9 @@ class Trainer:
         writer.setup_local_writer(
             self.config.logging, max_iter=self.config.max_num_iterations, banner_messages=banner_messages
         )
+        if self.config.live.attempt_dir is not None and self.local_rank == 0:
+            self.live = LiveHook(self.config.live, self.config.live.attempt_dir)
+            writer.EVENT_WRITERS.append(self.live)
         writer.put_config(name="config", config_dict=dataclasses.asdict(self.config), step=0)
         profiler.setup_profiler(self.config.logging, writer_log_path)
 
@@ -239,6 +244,8 @@ class Trainer:
             )
 
         self._init_viewer_state()
+        if self.live:
+            self.live.start(self)
         with TimeWriter(writer, EventName.TOTAL_TRAIN_TIME):
             num_iterations = self.config.max_num_iterations - self._start_step
             step = 0
@@ -307,6 +314,9 @@ class Trainer:
                     self.save_checkpoint(step)
 
                 writer.write_out_storage()
+                if self.live:
+                    with self.train_lock:
+                        self.live.after_step(step)
 
         # save checkpoint at the end of training, and write out any remaining events
         self._after_train()
@@ -328,6 +338,8 @@ class Trainer:
         self.save_checkpoint(self.step)
         # write out any remaining events (e.g., total train time)
         writer.write_out_storage()
+        if self.live:
+            self.live.close(self.step)
         table = Table(
             title=None,
             show_header=False,
@@ -482,6 +494,8 @@ class Trainer:
             for f in self.checkpoint_dir.glob("*.ckpt"):
                 if f != ckpt_path:
                     f.unlink()
+        if self.live:
+            self.live.after_checkpoint(self.checkpoint_dir)
 
     @profiler.time_function
     def train_iteration(self, step: int) -> TRAIN_INTERATION_OUTPUT:

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -23,7 +24,7 @@ from typing import Any, Dict, Literal, Optional
 
 import yaml
 
-from nerfstudio.configs.base_config import InstantiateConfig, LoggingConfig, MachineConfig, ViewerConfig
+from nerfstudio.configs.base_config import InstantiateConfig, LiveConfig, LoggingConfig, MachineConfig, ViewerConfig
 from nerfstudio.configs.config_utils import to_immutable_dict
 from nerfstudio.engine.optimizers import OptimizerConfig
 from nerfstudio.engine.schedulers import SchedulerConfig
@@ -52,6 +53,8 @@ class ExperimentConfig(InstantiateConfig):
     """Logging configuration"""
     viewer: ViewerConfig = field(default_factory=ViewerConfig)
     """Viewer configuration"""
+    live: LiveConfig = field(default_factory=LiveConfig)
+    """Live reporting configuration"""
     pipeline: VanillaPipelineConfig = field(default_factory=VanillaPipelineConfig)
     """Pipeline configuration"""
     optimizers: Dict[str, Any] = to_immutable_dict(
@@ -134,4 +137,7 @@ class ExperimentConfig(InstantiateConfig):
         base_dir.mkdir(parents=True, exist_ok=True)
         config_yaml_path = base_dir / "config.yml"
         CONSOLE.log(f"Saving config to: {config_yaml_path}")
-        config_yaml_path.write_text(yaml.dump(self), "utf8")
+        # Where this process reports to says nothing about the run, and other versions do not know the option.
+        saved = copy.copy(self)
+        del saved.live
+        config_yaml_path.write_text(yaml.dump(saved), "utf8")

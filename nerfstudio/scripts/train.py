@@ -247,7 +247,9 @@ def main(config: TrainerConfig) -> None:
 
     if config.load_config:
         CONSOLE.log(f"Loading pre-set config from: {config.load_config}")
+        live = config.live
         config = yaml.load(config.load_config.read_text(), Loader=yaml.Loader)
+        config.live = live  # save_config leaves it out
 
     config.set_timestamp()
 
