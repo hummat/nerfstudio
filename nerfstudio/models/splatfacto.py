@@ -164,7 +164,7 @@ class SplatfactoModelConfig(ModelConfig):
     """If True, fit a small smooth warp per training image that absorbs what its camera model misses: rolling shutter, video stabilisation, focus breathing, lens residue and small pose errors. Renders and exports do not use it."""
     calibration_grid_shape: Tuple[int, int] = (9, 9)
     """Control points of each image's calibration warp (X, Y)"""
-    calibration_zero_reg: float = 1e-4
+    calibration_zero_reg: float = 1e-3
     """Weight of the calibration warp's mean squared displacement, in milliradians"""
     calibration_smooth_reg: float = 1e-3
     """Weight of the calibration warp's mean squared second differences, in milliradians"""
