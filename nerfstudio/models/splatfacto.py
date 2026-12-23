@@ -37,6 +37,7 @@ from nerfstudio.cameras.cameras import Cameras
 from nerfstudio.data.scene_box import OrientedBox
 from nerfstudio.engine.callbacks import TrainingCallback, TrainingCallbackAttributes, TrainingCallbackLocation
 from nerfstudio.engine.optimizers import Optimizers
+from nerfstudio.model_components.calibration_warp import CalibrationWarp
 from nerfstudio.model_components.lib_bilagrid import BilateralGrid, color_correct, slice, total_variation_loss
 from nerfstudio.model_components.lib_ppisp import PPISP
 from nerfstudio.models.base_model import Model, ModelConfig
@@ -159,6 +160,14 @@ class SplatfactoModelConfig(ModelConfig):
     """If True, learn each training photo's exposure and white balance and the camera's vignetting and response curve
     (PPISP, https://arxiv.org/abs/2601.18336). Evaluation renders and exported splats leave them out and show the scene
     at the photos' average exposure and white balance. For photos of one camera; not together with use_bilateral_grid."""
+    use_calibration_warp: bool = False
+    """If True, fit a small smooth warp per training image that absorbs what its camera model misses: rolling shutter, video stabilisation, focus breathing, lens residue and small pose errors. Renders and exports do not use it."""
+    calibration_grid_shape: Tuple[int, int] = (9, 9)
+    """Control points of each image's calibration warp (X, Y)"""
+    calibration_zero_reg: float = 1e-4
+    """Weight of the calibration warp's mean squared displacement, in milliradians"""
+    calibration_smooth_reg: float = 1e-3
+    """Weight of the calibration warp's mean squared second differences, in milliradians"""
     color_corrected_metrics: bool = False
     """If True, apply color correction to the rendered images before computing the metrics."""
     strategy: Literal["default", "mcmc"] = "default"
@@ -262,6 +271,8 @@ class SplatfactoModel(Model):
                 grid_Y=self.config.grid_shape[1],
                 grid_W=self.config.grid_shape[2],
             )
+        if self.config.use_calibration_warp:
+            self.calibration_warp = CalibrationWarp(self.num_train_data, self.config.calibration_grid_shape)
 
         if self.config.use_ppisp:
             if self.config.use_bilateral_grid:
@@ -374,6 +385,8 @@ class SplatfactoModel(Model):
 
     def step_post_backward(self, step):
         assert step == self.step
+        if self.config.use_calibration_warp:
+            self.calibration_warp.remove_drift(self.last_size[0] / self.last_size[1])
         if isinstance(self.strategy, DefaultStrategy):
             self.strategy.step_post_backward(
                 params=self.gauss_params,
@@ -438,6 +451,8 @@ class SplatfactoModel(Model):
             gps["bilateral_grid"] = list(self.bil_grids.parameters())
         if self.config.use_ppisp:
             gps["ppisp"] = list(self.ppisp.parameters())
+        if self.config.use_calibration_warp:
+            gps["calibration_warp"] = list(self.calibration_warp.parameters())
         self.camera_optimizer.get_param_groups(param_groups=gps)
         return gps
 
@@ -548,6 +563,11 @@ class SplatfactoModel(Model):
         W, H = int(camera.width.item()), int(camera.height.item())
         self.last_size = (H, W)
         camera.rescale_output_resolution(camera_scale_fac)  # type: ignore
+
+        if self.config.use_calibration_warp and self.training:
+            if camera.metadata is not None and "cam_idx" in camera.metadata:
+                self.calibration_idx = camera.metadata["cam_idx"]
+                means_crop = self.calibration_warp.displace(self.calibration_idx, means_crop, viewmat[0], K[0], W, H)
 
         # apply the compensation of screen space blurring to gaussians
         if self.config.rasterize_mode not in ["antialiased", "classic"]:
@@ -661,6 +681,8 @@ class SplatfactoModel(Model):
         metrics_dict["gaussian_count"] = self.num_points
 
         self.camera_optimizer.get_metrics_dict(metrics_dict)
+        if self.config.use_calibration_warp:
+            metrics_dict["calibration_warp_rms_mrad"] = self.calibration_warp.grids.detach().square().mean().sqrt()
         return metrics_dict
 
     def get_loss_dict(self, outputs, batch, metrics_dict=None) -> Dict[str, torch.Tensor]:
@@ -722,6 +744,10 @@ class SplatfactoModel(Model):
                 loss_dict["tv_loss"] = 10 * total_variation_loss(self.bil_grids.grids)
             if self.config.use_ppisp:
                 loss_dict["ppisp_reg"] = self.ppisp.regularization_loss()
+            if self.config.use_calibration_warp:
+                loss_dict["calibration_warp_reg"] = self.calibration_warp.regularization(
+                    self.calibration_idx, self.config.calibration_zero_reg, self.config.calibration_smooth_reg
+                )
 
         return loss_dict
 

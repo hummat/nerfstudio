@@ -647,6 +647,12 @@ method_configs["splatfacto"] = TrainerConfig(
                 lr_final=2e-5, max_steps=30000, warmup_steps=500, lr_pre_warmup=2e-5
             ),
         },
+        "calibration_warp": {
+            "optimizer": AdamOptimizerConfig(lr=5e-3, eps=1e-15),
+            "scheduler": ExponentialDecaySchedulerConfig(
+                lr_final=5e-4, max_steps=30000, warmup_steps=1000, lr_pre_warmup=0
+            ),
+        },
     },
     viewer=ViewerConfig(num_rays_per_chunk=1 << 15),
     vis="viewer",
@@ -711,6 +717,12 @@ method_configs["splatfacto-big"] = TrainerConfig(
             "optimizer": AdamOptimizerConfig(lr=2e-3, eps=1e-15),
             "scheduler": ExponentialDecaySchedulerConfig(
                 lr_final=2e-5, max_steps=30000, warmup_steps=500, lr_pre_warmup=2e-5
+            ),
+        },
+        "calibration_warp": {
+            "optimizer": AdamOptimizerConfig(lr=5e-3, eps=1e-15),
+            "scheduler": ExponentialDecaySchedulerConfig(
+                lr_final=5e-4, max_steps=30000, warmup_steps=1000, lr_pre_warmup=0
             ),
         },
     },
@@ -778,6 +790,12 @@ method_configs["splatfacto-mcmc"] = TrainerConfig(
             "optimizer": AdamOptimizerConfig(lr=2e-3, eps=1e-15),
             "scheduler": ExponentialDecaySchedulerConfig(
                 lr_final=2e-5, max_steps=30000, warmup_steps=500, lr_pre_warmup=2e-5
+            ),
+        },
+        "calibration_warp": {
+            "optimizer": AdamOptimizerConfig(lr=5e-3, eps=1e-15),
+            "scheduler": ExponentialDecaySchedulerConfig(
+                lr_final=5e-4, max_steps=30000, warmup_steps=1000, lr_pre_warmup=0
             ),
         },
     },
