@@ -362,6 +362,11 @@ class SplatfactoModel(Model):
         return self.gauss_params["opacities"]
 
     def load_state_dict(self, dict, **kwargs):  # type: ignore
+        # A checkpoint only fits the corrections it was trained with.
+        for option, module in (("use-ppisp", "ppisp"), ("use-calibration-warp", "calibration_warp")):
+            trained = any(key.startswith(f"{module}.") for key in dict)
+            if trained != hasattr(self, module):
+                raise ValueError(f"The checkpoint needs --pipeline.model.{option} {trained}, as it was trained")
         # resize the parameters to match the new number of points
         self.step = 30000
         if "means" in dict:
@@ -370,10 +375,9 @@ class SplatfactoModel(Model):
             for p in ["means", "scales", "quats", "features_dc", "features_rest", "opacities"]:
                 dict[f"gauss_params.{p}"] = dict[p]
         newp = dict["gauss_params.means"].shape[0]
-        for name, param in self.gauss_params.items():
-            old_shape = param.shape
-            new_shape = (newp,) + old_shape[1:]
-            self.gauss_params[name] = torch.nn.Parameter(torch.zeros(new_shape, device=self.device))
+        # In place: a resumed training's optimizers already hold these parameters.
+        for param in self.gauss_params.values():
+            param.data = param.new_zeros((newp,) + param.shape[1:])
         super().load_state_dict(dict, **kwargs)
 
     def set_crop(self, crop_box: Optional[OrientedBox]):
