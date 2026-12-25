@@ -131,9 +131,8 @@ class ExponentialDecayScheduler(Scheduler):
                         + (lr_init - self.config.lr_pre_warmup) * step / self.config.warmup_steps
                     )
             else:
-                t = np.clip(
-                    (step - self.config.warmup_steps) / (self.config.max_steps - self.config.warmup_steps), 0, 1
-                )
+                decay_steps = self.config.max_steps - self.config.warmup_steps
+                t = np.clip((step - self.config.warmup_steps) / decay_steps, 0, 1) if decay_steps > 0 else 1.0
                 lr = np.exp(np.log(lr_init) * (1 - t) + np.log(lr_final) * t)
             return lr / lr_init  # divided by lr_init because the multiplier is with the initial learning rate
 
@@ -166,7 +165,8 @@ class CosineDecayScheduler(Scheduler):
                 learning_factor = step / self.config.warm_up_end
             else:
                 alpha = self.config.learning_rate_alpha
-                progress = (step - self.config.warm_up_end) / (self.config.max_steps - self.config.warm_up_end)
+                decay_steps = self.config.max_steps - self.config.warm_up_end
+                progress = (step - self.config.warm_up_end) / decay_steps if decay_steps > 0 else 1.0
                 learning_factor = (np.cos(np.pi * progress) + 1.0) * 0.5 * (1 - alpha) + alpha
             return learning_factor
 
