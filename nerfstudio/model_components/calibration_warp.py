@@ -18,7 +18,7 @@ Per-image calibration correction: a small smooth warp per training image, fitted
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -45,6 +45,8 @@ class CalibrationWarp(nn.Module):
         width, height = grid_shape
         assert width >= 3 and height >= 3, "the smoothness prior needs three control points per axis"
         self.grids = nn.Parameter(torch.zeros(num_images, 2, height, width))
+        # each image's width and height over its longer side, noted as the images are rendered
+        self.extents: Optional[Tensor] = None
 
     def offsets(self, image_idx: int, xy: Float[Tensor, "n 2"]) -> Float[Tensor, "n 2"]:
         """Displacements in units of the focal length.
@@ -75,10 +77,16 @@ class CalibrationWarp(nn.Module):
             viewmat: world to camera (OpenCV axes)
             K: intrinsics at the resolution width x height
         """
-        R = viewmat[:3, :3].detach()
+        extent = self.grids.new_tensor([width, height]) / max(width, height)
+        if self.extents is None:
+            self.extents = extent.repeat(len(self.grids), 1)  # until rendered, an image counts as shaped like this one
+        self.extents[image_idx] = extent
+
+        R = viewmat[:3, :3]
+        cam = means @ R.T + viewmat[:3, 3]
+        depth = cam[:, 2:].clamp_min(0.0)  # points behind the camera stay where they are
+        # The grid coordinates carry no gradient: a smooth grid changes little as a point moves.
         with torch.no_grad():
-            cam = means @ R.T + viewmat[:3, 3]
-            depth = cam[:, 2:].clamp_min(0.0)  # points behind the camera stay where they are
             pixels = (cam / depth.clamp_min(1e-6)) @ K.T
             xy = pixels[:, :2] / pixels.new_tensor([width, height])
             xy = torch.where(depth > 0, xy, 0.0)
@@ -91,21 +99,26 @@ class CalibrationWarp(nn.Module):
         return zero_mult * grid.square().mean() + smooth_mult * bend
 
     @torch.no_grad()
-    def remove_drift(self, aspect: float) -> None:
+    def remove_drift(self) -> None:
         """Removes the shift, roll and zoom that all images' warps have in common, by least squares. The scene can
         absorb these by moving, turning or growing, so left in, they would carry the splat away from the frame of
         the given cameras. Any other common part (lens residue, the skew of a steady pan) is a real correction.
 
-        Args:
-            aspect: image height over width
+        One amount of each is fitted over all images, each in the shape it was last rendered in by `displace`.
+        Portrait and landscape photos of one camera share their longer side, so the amounts mean the same in both.
         """
+        if self.extents is None:  # nothing rendered yet
+            return
         height, width = self.grids.shape[-2:]
         y, x = torch.meshgrid(
-            torch.linspace(-aspect, aspect, height, device=self.grids.device),
+            torch.linspace(-1, 1, height, device=self.grids.device),
             torch.linspace(-1, 1, width, device=self.grids.device),
             indexing="ij",
         )
+        x = x * self.extents[:, 0, None, None]
+        y = y * self.extents[:, 1, None, None]
         one, zero = torch.ones_like(x), torch.zeros_like(x)
-        basis = torch.stack([one, zero, zero, one, -y, x, x, y]).view(4, 2, height, width)  # mutually orthogonal
-        amount = (basis * self.grids.mean(0)).sum((1, 2, 3)) / basis.square().sum((1, 2, 3))
-        self.grids -= (amount[:, None, None, None] * basis).sum(0)
+        # per image: shift right, shift down, roll, zoom; mutually orthogonal
+        basis = torch.stack([one, zero, zero, one, -y, x, x, y], 1).unflatten(1, (4, 2))
+        amount = (basis * self.grids[:, None]).sum((0, 2, 3, 4)) / basis.square().sum((0, 2, 3, 4))
+        self.grids -= (amount[:, None, None, None] * basis).sum(1)

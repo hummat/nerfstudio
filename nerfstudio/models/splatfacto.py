@@ -390,7 +390,7 @@ class SplatfactoModel(Model):
     def step_post_backward(self, step):
         assert step == self.step
         if self.config.use_calibration_warp:
-            self.calibration_warp.remove_drift(self.last_size[0] / self.last_size[1])
+            self.calibration_warp.remove_drift()
         if isinstance(self.strategy, DefaultStrategy):
             self.strategy.step_post_backward(
                 params=self.gauss_params,

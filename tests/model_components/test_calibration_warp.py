@@ -89,6 +89,60 @@ def test_recovers_planted_warp_from_photometric_loss():
     assert error < 0.1
 
 
+def test_gradients_follow_the_projection():
+    """Camera and Gaussian positions get the derivative of where the warped points land, at every depth."""
+    viewmat = rotated_viewmat().double()
+    points = points_in_view(rotated_viewmat(), 20).double()
+    intrinsics = K.double()
+
+    def uv(warp: CalibrationWarp, params: torch.Tensor) -> torch.Tensor:
+        """params: a shift of the points, then the camera's rotation and translation."""
+        a, b, c = params[3:6]
+        o = params.new_zeros(())
+        twist = torch.stack([o, -c, b, params[6], c, o, -a, params[7], -b, a, o, params[8], o, o, o, o]).view(4, 4)
+        pose = torch.linalg.matrix_exp(twist) @ viewmat
+        moved = warp.displace(0, points + params[:3], pose, intrinsics, WIDTH, HEIGHT)
+        return project(moved, pose, intrinsics)
+
+    y, x = torch.meshgrid(torch.linspace(-1, 1, 9), torch.linspace(-1, 1, 9), indexing="ij")
+    constant = torch.full((2, 9, 9), 5.0)
+    smooth = 5.0 * torch.stack([torch.sin(2 * x) + y, torch.cos(2 * y) * x])
+    # The smooth grid's error is what the detached grid coordinates leave out: below 2 % of the derivative.
+    for grid, rtol in ((constant, 1e-6), (smooth, 0.02)):
+        warp = CalibrationWarp(1).double()
+        with torch.no_grad():
+            warp.grids[0] = grid
+        zero = torch.zeros(9, dtype=torch.float64)
+        analytic = torch.autograd.functional.jacobian(lambda p: uv(warp, p), zero)
+        steps = 1e-6 * torch.eye(9, dtype=torch.float64)
+        numeric = torch.stack([(uv(warp, h) - uv(warp, -h)) / 2e-6 for h in steps], -1)
+        torch.testing.assert_close(analytic, numeric, atol=rtol * numeric.abs().max().item(), rtol=0)
+
+
+def drift_fields(extent_x: float, extent_y: float) -> torch.Tensor:
+    """Shift right, shift down, roll and zoom on a 9 x 9 grid over an image of this shape."""
+    y, x = torch.meshgrid(torch.linspace(-extent_y, extent_y, 9), torch.linspace(-extent_x, extent_x, 9), indexing="ij")
+    one, zero = torch.ones_like(x), torch.zeros_like(x)
+    return torch.stack([one, zero, zero, one, -y, x, x, y]).view(4, 2, 9, 9)
+
+
+def render_once(warp: CalibrationWarp, image_idx: int, width: int, height: int) -> None:
+    warp.displace(image_idx, torch.zeros(1, 3), torch.eye(4), K, width, height)
+
+
+def test_remove_drift_fits_one_drift_across_image_shapes():
+    """Landscape and portrait photos that drift together lose exactly that, whichever was rendered last."""
+    warp = CalibrationWarp(2)
+    render_once(warp, 0, WIDTH, HEIGHT)
+    render_once(warp, 1, HEIGHT, WIDTH)
+    amount = torch.tensor([0.3, -0.4, 0.2, 0.1])[:, None, None, None]
+    with torch.no_grad():
+        warp.grids[0] = (amount * drift_fields(1.0, HEIGHT / WIDTH)).sum(0)
+        warp.grids[1] = (amount * drift_fields(HEIGHT / WIDTH, 1.0)).sum(0)
+    warp.remove_drift()
+    assert warp.grids.abs().max() < 1e-5
+
+
 def test_remove_drift_takes_only_the_common_shift_roll_and_zoom():
     aspect = HEIGHT / WIDTH
     y, x = torch.meshgrid(torch.linspace(-aspect, aspect, 9), torch.linspace(-1, 1, 9), indexing="ij")
@@ -99,9 +153,10 @@ def test_remove_drift_takes_only_the_common_shift_roll_and_zoom():
     per_image -= per_image.mean(0)
 
     warp = CalibrationWarp(4)
+    render_once(warp, 0, WIDTH, HEIGHT)
     with torch.no_grad():
         warp.grids.copy_(per_image + shared + drift)
-    warp.remove_drift(aspect)
+    warp.remove_drift()
     left = warp.grids.detach() - per_image
     zoom = (shared * torch.stack([x, y])).sum() / (x**2 + y**2).sum()
     expected = shared - zoom * torch.stack([x, y])
@@ -109,7 +164,7 @@ def test_remove_drift_takes_only_the_common_shift_roll_and_zoom():
 
     with torch.no_grad():
         warp.grids.copy_(torch.stack([y, zero]).expand_as(warp.grids))  # the skew of a steady pan is half a roll
-    warp.remove_drift(aspect)
+    warp.remove_drift()
     assert warp.grids.abs().max() > 0.1
 
 
